@@ -1,0 +1,74 @@
+name: Windows portable EXE (manual, no paid runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_free_quota:
+        description: Explicitly confirm use of free standard public runner; no paid resources
+        required: true
+        type: boolean
+        default: false
+      publish_release:
+        description: Attach verified portable ZIP to temporary PUBLIC snapshot repo release
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  portable:
+    if: inputs.confirm_free_quota && github.event.repository.private == false && github.repository == 'Denis-create-boop/audio-to-tabs-build'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+      AUDIO_TO_TABS_RUN_MODEL_TESTS: '1'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install native CPU-only build dependencies
+        run: python packaging/install-build-deps.py
+      - name: Source tests before freezing
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Freeze native Windows app
+        run: python -m PyInstaller --clean --noconfirm packaging/AudioToTabs.spec
+      - name: Prepare local test tools from official sources (not redistributed)
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path dist/AudioToTabs/AudioToTabs.exe).Path
+          $env:AUDIO_TO_TABS_TOOLS = Join-Path $env:RUNNER_TEMP "audio-tabs-tools"
+          $env:AUDIO_TO_TABS_MODELS = Join-Path $env:RUNNER_TEMP "audio-tabs-models"
+          "AUDIO_TO_TABS_TOOLS=$env:AUDIO_TO_TABS_TOOLS" >> $env:GITHUB_ENV
+          "AUDIO_TO_TABS_MODELS=$env:AUDIO_TO_TABS_MODELS" >> $env:GITHUB_ENV
+          foreach ($command in @('prepare-tools','prepare-models')) {
+            $process = Start-Process -FilePath $exe -ArgumentList $command -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Frozen $command failed: $($process.ExitCode)" }
+          }
+      - name: Verify actual frozen GUI, audio recognition and GP5 export
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path dist/AudioToTabs/AudioToTabs.exe).Path
+          $result = Join-Path $env:RUNNER_TEMP "frozen-smoke.json"
+          $process = Start-Process -FilePath $exe -ArgumentList @('--frozen-smoke','--result',"`"$result`"",'--mixed') -Wait -PassThru
+          if (Test-Path ($result -replace '\.json$','.log')) { Get-Content ($result -replace '\.json$','.log') }
+          if (Test-Path $result) { Get-Content $result }
+          if ($process.ExitCode -ne 0 -or !(Test-Path $result)) { throw "Frozen smoke failed: $($process.ExitCode)" }
+          $data = Get-Content $result -Raw | ConvertFrom-Json
+          if (!$data.success -or !$data.frozen -or !$data.mixed_worker.completed -or !$data.guitar.gp5_valid -or !$data.bass.gp5_valid) { throw 'Required frozen checks not complete' }
+      - name: Create ZIP with licenses and SHA256
+        run: python packaging/finalize-package.py
+      - name: Publish verified ZIP to temporary public snapshot only
+        if: inputs.publish_release && github.event.repository.private == false && github.repository == 'Denis-create-boop/audio-to-tabs-build'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create --prerelease "portable-${{ github.run_id }}" AudioToTabs-Windows-x64.zip AudioToTabs-Windows-x64.zip.sha256 --target "${{ github.sha }}" --title "Verified Windows x64 portable build ${{ github.run_id }}" --notes "CPU-only portable ZIP. Extract entire archive. First-use tools/models obtained directly from upstream. Synthetic frozen smoke passed. No research-only model weights or FFmpeg binaries included."
+          if ($LASTEXITCODE -ne 0) { throw "Release upload failed" }

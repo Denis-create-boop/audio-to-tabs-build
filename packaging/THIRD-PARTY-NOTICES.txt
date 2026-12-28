@@ -1,0 +1,27 @@
+Audio to Tabs portable third-party notices
+
+Basic Pitch 0.4.0, Copyright Spotify AB, Apache-2.0; its bundled ONNX model
+and package license/notice are retained. Upstream: https://github.com/spotify/basic-pitch
+Demucs 4.0.1 code, MIT: https://github.com/facebookresearch/demucs
+The official research-only pretrained Demucs checkpoint is not distributed.
+FFmpeg binaries not distributed; the user may explicitly obtain them from the
+upstream imageio-ffmpeg 0.5.1 PyPI release. Wrapper BSD-2-Clause:
+https://github.com/imageio/imageio-ffmpeg . FFmpeg itself has separate license terms:
+https://ffmpeg.org/legal.html .
+PyGuitarPro 0.10.0, LGPL-3.0-only: https://github.com/Perlence/PyGuitarPro .
+Its original Python source is external and replaceable in _internal/guitarpro.
+You may modify/replace that library and reverse engineer for debugging those changes.
+Exact source release is https://pypi.org/project/PyGuitarPro/0.10.0/#files .
+SoundFile uses libsndfile (LGPL). DLL external under _internal/_soundfile_data;
+replaceable with compatible versions. Upstream https://github.com/libsndfile/libsndfile
+and https://github.com/bastibe/python-soundfile . Source wheel release:
+https://pypi.org/project/soundfile/0.12.1/#files .
+lameenc 1.7.0 (LGPLv3), replacement-capable extension, source:
+https://github.com/chrisstaite/lameenc and https://pypi.org/project/lameenc/1.7.0/#files .
+Bundled libsndfile and codecs: corresponding binary build recipes and notices at
+https://github.com/bastibe/libsndfile-binaries (see exact SoundFile release submodule).
+Python interpreter license included in THIRD_PARTY/Python-LICENSE.txt.
+The installed package licenses and notices are under _internal/third_party_licenses;
+exact dependency versions in THIRD_PARTY/build-dependencies.json.
+This archive is a personal build, not a declaration of permission to commercially
+redistribute the app or externally downloaded research model weights.
