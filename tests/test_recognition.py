@@ -140,7 +140,8 @@ class LocalToolsStatusTests(unittest.TestCase):
                 self.assertFalse(r.local_tools_status().demucs)
                 descriptor.write_text(r._MODEL_YAML, encoding="utf-8")
                 self.assertTrue(r.local_tools_status().ready)
-                self.assertEqual(r.prepare_models(), repo)
+                # Windows TEMP can use an 8.3 alias while resolve() returns the long path.
+                self.assertTrue(r.prepare_models().samefile(repo))
                 self.assertTrue(r.local_tools_status().ready)
                 descriptor.write_bytes(b"\xff")
                 self.assertEqual(r.local_tools_status(), r.LocalToolsStatus(True, False))
