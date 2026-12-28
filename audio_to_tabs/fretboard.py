@@ -62,7 +62,7 @@ class FretboardView(ttk.Frame):
             duration=note.end-note.start
             rhythm=rhythm_label(duration,self.score.tempo) if self.score else ''
             self.description.set(f'Распознано: {RU_NOTES[note.midi%12]} ({note_name(note.midi)}) · струна {note.string} · лад {note.fret} · {duration:.2f} с ({rhythm})')
-        self._draw()
+        self._draw_marker()
         if self.score and note and note.fret is not None:
             bounds=self.canvas.bbox('selected_fret')
             region=self.canvas.cget('scrollregion').split()
@@ -96,6 +96,16 @@ class FretboardView(ttk.Frame):
             if fret<=max_fret:
                 x=left+fret*step; y=top+(strings-1)*spacing/2
                 c.create_oval(x-3,y-3,x+3,y+3,fill=self.palette['hint'],outline='')
+        self._draw_marker()
+
+    def _draw_marker(self):
+        c = self.canvas
+        c.delete('selected_fret')
+        if self.score is None and self.preview is None:
+            return
+        raw_tuning,max_fret=(self.score.tuning,self.score.max_fret) if self.score is not None else self.preview
+        strings = len(raw_tuning)
+        left,step,top,spacing=62,29,25,11
         note=self.note
         if note and note.string is not None and note.fret is not None and 1<=note.string<=strings and 0<=note.fret<=max_fret:
             x=left+note.fret*step; y=top+(note.string-1)*spacing

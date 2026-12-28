@@ -124,6 +124,67 @@ class GuiLogicTests(unittest.TestCase):
         self.assertTrue(any(str(n.fret) in labels for ch in score.chords for n in ch.notes))
         self.assertTrue(any('note:0:0' in opts.get('tags',()) for _,_,opts in view.canvas.items))
 
+    def test_dense_graphic_spacing_and_unassigned_not_drawn(self):
+        from audio_to_tabs.tab_view import TabView
+        from audio_to_tabs.themes import THEMES, DEFAULT_THEME
+        from dataclasses import replace
+        score=build_tab([event(i*.055,i*.055+.04,40) for i in range(24)] +
+                        [event(.01,.08,18,.3)],'E2 A2 D3 G3 B3 E4')
+        class CanvasFixture:
+            def __init__(self): self.items=[]
+            def winfo_width(self): return 800
+            def winfo_height(self): return 360
+            def delete(self,*a): self.items.clear()
+            def configure(self,**kw): self.region=kw.get('scrollregion')
+            def create_text(self,*a,**kw): self.items.append(('text',a,kw))
+            def create_line(self,*a,**kw): self.items.append(('line',a,kw))
+            def create_rectangle(self,*a,**kw): self.items.append(('rectangle',a,kw))
+        view=object.__new__(TabView); view.canvas=CanvasFixture(); view.score=score;view.selected=None
+        view._draw()
+        labels=[(a,kw) for kind,a,kw in view.canvas.items if kind=='text' and any(t.startswith('note:') for t in kw.get('tags',()))]
+        self.assertEqual(len(labels),24)
+        self.assertTrue(all(kw['text']=='0' and kw['fill']==THEMES[DEFAULT_THEME]['ink'] for _,kw in labels))
+        positions=[a[0] for a,_ in labels]
+        self.assertTrue(all(b-a>=40 for a,b in zip(positions,positions[1:])))
+        self.assertGreater(view.canvas.region[2],800)
+        unassigned=[n for c in score.chords for n in c.notes if n.string is None]
+        self.assertEqual(len(unassigned),1)
+        self.assertIn('вне диапазона',review_flag(unassigned[0]))
+        self.assertFalse(any(str(kw.get('text','')).startswith('!') for _,_,kw in view.canvas.items))
+        view.score=build_tab([event(i*.125,i*.125+.1,40+i%5) for i in range(2048)], 'E2 A2 D3 G3 B3 E4')
+        view._draw()
+        labels=[kw for kind,a,kw in view.canvas.items if kind=='text' and any(t.startswith('note:') for t in kw.get('tags',()))]
+        self.assertEqual(len(labels),2048)
+        self.assertGreater(view.canvas.region[3],5000)
+
+
+    @unittest.skipUnless(os.environ.get('DISPLAY') or os.name=='nt','no GUI display')
+    def test_real_tk_selection_preserves_items_and_review_of_unplaced(self):
+        import tkinter as tk
+        from audio_to_tabs.gui import Application
+        root=tk.Tk()
+        try:
+            app=Application(root)
+            app.score=build_tab([event(0,.2,18),event(.3,.4,40),event(.5,.6,52)],'E2 A2 D3 G3 B3 E4')
+            app.tab.set_score(app.score); app.fretboard.set_score(app.score); app._fill_review();app._show_summary()
+            root.update_idletasks();root.update()
+            self.assertTrue(app.tree.exists('0:0'))
+            self.assertFalse(app.tab.canvas.find_withtag('note:0:0'))
+            self.assertIn('вне диапазона',app.tree.item('0:0')['values'][-1])
+            self.assertNotEqual(app.review_toggle.cget('text'),'Проверить ноты')
+            before=app.tab.canvas.find_all()
+            app.tab.select_note(1,0);app.tab.select_note(2,0)
+            self.assertEqual(before,app.tab.canvas.find_all())
+            self.assertEqual(app.tab.canvas.itemcget('note-bg:2:0','fill'),app.palette['accent'])
+            before=set(app.fretboard.canvas.find_all())
+            app.fretboard.show_note(app.score.chords[1].notes[0])
+            first=set(app.fretboard.canvas.find_all())
+            self.assertTrue(before < first)
+            app.fretboard.show_note(app.score.chords[2].notes[0])
+            self.assertTrue(before < set(app.fretboard.canvas.find_all()))
+        finally:
+            root.destroy()
+
     def test_theme_preferences_round_trip(self):
         from audio_to_tabs.themes import THEMES, DEFAULT_THEME, load_theme, save_theme
         with TemporaryDirectory() as d:

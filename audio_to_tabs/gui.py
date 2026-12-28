@@ -118,7 +118,8 @@ def assign_note(score, chord_index: int, note_index: int, string: int, fret: int
     chords = list(score.chords)
     chord = chords[chord_index]
     notes = list(chord.notes)
-    notes[note_index] = replace(notes[note_index], string=string, fret=fret, ambiguous=False, reason='')
+    notes[note_index] = replace(notes[note_index], string=string, fret=fret, ambiguous=False,
+                                reason=notes[note_index].reason if notes[note_index].detected_end is not None else '')
     chords[chord_index] = replace(chord, notes=tuple(notes))
     return replace(score, chords=tuple(chords))
 
@@ -138,12 +139,14 @@ def remove_note(score, chord_index: int, note_index: int):
 
 def review_flag(note) -> str:
     if note.string is None or note.fret is None:
-        return 'Не размещена'
+        return getattr(note,'reason','') or 'Не размещена'
     flags = []
     if note.confidence < .6:
         flags.append('Низкая уверенность')
     if note.ambiguous:
         flags.append('Варианты аппликатуры')
+    if getattr(note,'reason',''):
+        flags.append(note.reason)
     return '; '.join(flags) if flags else '—'
 
 
@@ -197,7 +200,7 @@ class Application:
         self.tab_heading = tk.StringVar(value='Табулатура · 4/4')
         self.metro_label = tk.StringVar(value='120 BPM')
         self.metro_beat = tk.StringVar(value='○ ○ ○ ○')
-        self.flagged_only = tk.BooleanVar(value=False)
+        self.flagged_only = tk.BooleanVar(value=True)
         self.assignment = tk.StringVar()
         self.assignment_info = tk.StringVar(value='Выберите ноту на табулатуре или в таблице.')
         self.queue = Queue()
@@ -334,7 +337,7 @@ class Application:
         ttk.Label(metro,textvariable=self.metro_beat,style='Hint.TLabel',font=('Segoe UI',11)).pack(side='left',padx=(0,8))
         self.metro_button=ttk.Button(metro,text='Метроном',command=self._toggle_metronome); self.metro_button.pack(side='left')
         self.tab=TabView(tab_frame,on_note=self._canvas_select,on_hover=self._hover_note); self.tab.grid(row=2,column=0,sticky='nsew')
-        ttk.Label(tab_frame,text='Линии под цифрами показывают длительность; пустые участки — паузы. Коричневые ноты — на проверку; красные — не размещены.',wraplength=790).grid(row=3,column=0,sticky='ew',padx=6,pady=4)
+        ttk.Label(tab_frame,text='Линии под цифрами — длительность. Пустые участки — нет размещённых нот. Сомнительные и неразмещённые ноты — отдельно в списке проверки.',wraplength=790).grid(row=3,column=0,sticky='ew',padx=6,pady=4)
         paned.add(tab_frame,weight=1)
         self.paned=paned
         self.review_open=False
@@ -395,10 +398,12 @@ class Application:
         if self.review_open:
             self.paned.add(self.review,weight=0)
             self.review_toggle.configure(text='Скрыть проверку')
+            self._show_summary()
             self._review_select(scroll=False)
         else:
             self.paned.forget(self.review)
             self.review_toggle.configure(text='Проверить ноты')
+            self._show_summary()
 
     def _theme_changed(self,_event=None):
         self._stop_metronome()
@@ -733,11 +738,10 @@ class Application:
         notes=[n for chord in self.score.chords for n in chord.notes]
         placed=sum(n.string is not None and n.fret is not None for n in notes)
         flagged=sum(review_flag(n)!='—' for n in notes)
-        warnings=' '.join(map(str,self.score.warnings[:3]))
-        if len(self.score.warnings)>3: warnings+=f' (+{len(self.score.warnings)-3} примечаний; проверьте список нот.)'
+        self.review_toggle.configure(text=f'Проверить ноты ({flagged})' if not self.review_open else f'Скрыть проверку ({flagged})')
         text=(f'Файл: {self.source.name if self.source else "—"} | {self.score.tempo:g} BPM | '
               f'нот: {len(notes)}, размещено: {placed}, проверить: {flagged}. {self.tempo_hint}')
-        if warnings: text+=f' Примечания исходного расчёта: {warnings}'
+        if self.score.warnings: text+=f' Примечаний исходного расчёта: {len(self.score.warnings)}.'
         self.summary.set(text)
 
     def _fill_review(self):
@@ -790,7 +794,7 @@ class Application:
         if choices:
             label=next((key for key,v in self.edit_options.items() if v==(n.string,n.fret)),next(iter(self.edit_options)))
             self.assignment.set(label)
-        self.assignment_info.set(('Доступные варианты не меняют высоту и время ноты. ' if choices else 'Нет свободной струны с подходящим ладом. ') + (getattr(n,'reason','') or ''))
+        self.assignment_info.set(('Доступные варианты не меняют высоту и время ноты. ' if choices else 'Нет свободной струны с подходящим ладом. ') + (getattr(n,'reason','') or '') + (f' Исходное окончание: {time_label(n.detected_end)}.' if n.detected_end is not None else ''))
 
     def _apply_assignment(self):
         if self.busy or self.score is None or not self.tree.selection(): return

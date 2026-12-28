@@ -1,4 +1,4 @@
-name: Windows portable EXE (manual, no paid runner)
+name: Windows Setup and portable EXE (manual, no paid runner)
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ on:
         type: boolean
         default: false
       publish_release:
-        description: Attach verified portable ZIP to temporary PUBLIC snapshot repo release
+        description: Attach verified Setup EXE and portable ZIP to temporary PUBLIC snapshot repo release
         required: true
         type: boolean
         default: false
@@ -80,24 +80,19 @@ jobs:
             $process = Start-Process -FilePath $exe -ArgumentList $command -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "Frozen $command failed: $($process.ExitCode)" }
           }
-      - name: Verify actual frozen GUI, audio recognition and GP5 export
-        shell: pwsh
-        run: |
-          $exe = (Resolve-Path dist/AudioToTabs/AudioToTabs.exe).Path
-          $result = Join-Path $env:RUNNER_TEMP "frozen-smoke.json"
-          $process = Start-Process -FilePath $exe -ArgumentList @('--frozen-smoke','--result',"`"$result`"",'--mixed') -Wait -PassThru
-          if (Test-Path ($result -replace '\.json$','.log')) { Get-Content ($result -replace '\.json$','.log') }
-          if (Test-Path $result) { Get-Content $result }
-          if ($process.ExitCode -ne 0 -or !(Test-Path $result)) { throw "Frozen smoke failed: $($process.ExitCode)" }
-          $data = Get-Content $result -Raw | ConvertFrom-Json
-          if (!$data.success -or !$data.frozen -or !$data.instrument_dropdown.opened -or !$data.instrument_dropdown.bass_selected -or !$data.instrument_dropdown.popup_closed -or $data.instrument_dropdown.string_count -ne 4 -or !$data.mixed_worker.completed -or !$data.guitar.gp5_valid -or !$data.bass.gp5_valid) { throw 'Required frozen checks not complete' }
       - name: Create ZIP with licenses and SHA256
         run: python packaging/finalize-package.py
-      - name: Publish verified ZIP to temporary public snapshot only
+      - name: Build native Windows Setup with pinned Inno Setup
+        shell: pwsh
+        run: ./packaging/build-installer.ps1
+      - name: Verify native installer, installed GUI, recognition, GP5 and uninstall
+        shell: pwsh
+        run: ./packaging/test-installer.ps1
+      - name: Publish verified Setup and ZIP to temporary public snapshot only
         if: inputs.publish_release && github.event.repository.private == false && github.repository == 'Denis-create-boop/audio-to-tabs-build'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create --prerelease "portable-${{ github.run_id }}" AudioToTabs-Windows-x64.zip AudioToTabs-Windows-x64.zip.sha256 --target "${{ github.sha }}" --title "Verified Windows x64 portable build ${{ github.run_id }}" --notes "CPU-only portable ZIP. Extract entire archive. First-use tools/models obtained directly from upstream. Synthetic frozen smoke passed. No research-only model weights or FFmpeg binaries included."
+          gh release create --prerelease "portable-${{ github.run_id }}" AudioToTabs-Setup-Windows-x64.exe AudioToTabs-Setup-Windows-x64.exe.sha256 AudioToTabs-Windows-x64.zip AudioToTabs-Windows-x64.zip.sha256 --target "${{ github.sha }}" --title "Verified Windows x64 Setup and portable build ${{ github.run_id }}" --notes "CPU-only Setup EXE (choose install folder, optional desktop shortcut, standard Windows uninstall) and optional portable ZIP. First-use tools/models obtained directly from upstream. Installed native synthetic frozen smoke and installer lifecycle passed. No research-only model weights or FFmpeg binaries included."
           if ($LASTEXITCODE -ne 0) { throw "Release upload failed" }

@@ -5,7 +5,7 @@ Output string numbering follows Guitar Pro: 1 is the thinnest string.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import median
 from math import isfinite
@@ -64,6 +64,7 @@ class TabNote:
     ambiguous: bool = False
     alternatives: tuple[tuple[int, int], ...] = ()
     reason: str = ""
+    detected_end: float | None = None  # original tail before a conservative reattack trim
 
 
 @dataclass(frozen=True)
@@ -110,7 +111,7 @@ def build_tab(events: Iterable[NoteEvent], tuning: str | Iterable[int], tempo: f
         if not groups or event[0] - groups[-1][0][0] > chord_window:
             groups.append([])
         groups[-1].append(event)
-    chords, active = [], {}  # conventional string -> last note end
+    chords, active = [], {}  # conventional string -> (chord index, note index, TabNote)
     hand = 2.0
     for group in groups:
         onset = group[0][0]
@@ -128,9 +129,18 @@ def build_tab(events: Iterable[NoteEvent], tuning: str | Iterable[int], tempo: f
                 for string, fret in possible:
                     if string in used:
                         continue
-                    # Prior occupied strings cannot ring simultaneously with another note.
-                    if active.get(string, 0.) > onset + 1e-8:
-                        continue
+                    # A second detected attack of the same sounding pitch can
+                    # restart the same string. Only tolerate a small overlap
+                    # (<=80ms) of the estimated ringing tail, and never split an
+                    # event or assume a missing attack. Other overlaps remain
+                    # conflicts requiring review.
+                    previous = active.get(string)
+                    if previous is not None:
+                        earlier = previous[2]
+                        tail = earlier.end-onset
+                        if tail > 1e-8 and not (earlier.midi == event[2] and
+                                onset-earlier.start > max(chord_window, .045) and tail <= .080):
+                            continue
                     nonzero = frets + ((fret,) if fret else ())
                     span = max(nonzero) - min(nonzero) if len(nonzero) > 1 else 0
                     oldspan = max(frets) - min(frets) if len(frets) > 1 else 0
@@ -149,8 +159,19 @@ def build_tab(events: Iterable[NoteEvent], tuning: str | Iterable[int], tempo: f
                 warnings.append(f"{start:.2f} с: {note_name(midi)} — {reason}.")
             string, fret = assignment or (None, None)
             ambiguous = len(possible) > 1 or conf < .5 or assignment is None
-            if string is not None:
-                active[string] = end
+            if string is not None and string in active:
+                ci, ni, earlier = active[string]
+                if earlier.end > onset+1e-8:
+                    # Preserve the measured original endpoint for review.
+                    # This only shortens an estimated duration to an already
+                    # recognized repeat onset; no pitch or onset is invented.
+                    prior = chords[ci]
+                    prior_notes = list(prior.notes)
+                    prior_notes[ni] = replace(earlier, end=onset,
+                        detected_end=earlier.detected_end or earlier.end,
+                        reason='Хвост укорочен по следующей распознанной атаке — проверить')
+                    chords[ci] = replace(prior, notes=tuple(prior_notes),
+                                         end=max(n.end for n in prior_notes))
             notes.append(TabNote(start, end, midi, conf, string, fret, ambiguous, possible, reason))
         if frets:
             hand = float(median(frets))
@@ -158,6 +179,9 @@ def build_tab(events: Iterable[NoteEvent], tuning: str | Iterable[int], tempo: f
             warnings.append(f"{onset:.2f} с: широкий захват аккорда; проверьте аппликатуру.")
         notes.sort(key=lambda n:(n.string is None, n.string or 99, n.midi))
         chords.append(TabChord(onset, max(n.end for n in notes), tuple(notes)))
+        for note_index, note in enumerate(notes):
+            if note.string is not None:
+                active[note.string] = (len(chords)-1, note_index, note)
     return TabScore(tuning, float(tempo), instrument, tuple(chords), tuple(warnings), max((e[1] for e in clean), default=0.), max_fret)
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import ceil, isfinite
+from bisect import bisect_right
 import tkinter as tk
 from tkinter import ttk
 from .themes import THEMES, DEFAULT_THEME, accent_ink
@@ -39,26 +40,69 @@ class System:
     y: float
     width: float
     bar_seconds: float
+    # (absolute time, horizontal offset) anchor points for notation spacing.
+    anchors: tuple[tuple[float, float], ...] = ()
 
     def x_at(self, seconds: float) -> float:
-        return self.x + (seconds - self.start) / self.bar_seconds * (self.width / self.bars)
+        if not self.anchors:
+            return self.x + (seconds - self.start) / self.bar_seconds * (self.width / self.bars)
+        index = max(0, min(len(self.anchors)-2, bisect_right(self.anchors, (seconds, float('inf')))-1))
+        t0, px0 = self.anchors[index]
+        t1, px1 = self.anchors[index+1]
+        return self.x + px0 + (px1-px0) * max(0., min(1., (seconds-t0)/(t1-t0)))
 
 
-def layout_systems(duration: float, tempo: float, strings: int, width: int) -> list[System]:
-    """Wrap four-quarter bars by viewport width while retaining absolute time."""
+def layout_systems(duration: float, tempo: float, strings: int, width: int,
+                   attack_times=()) -> list[System]:
+    """Wrap whole measures; give dense attacks room without changing note timing."""
     if not isfinite(duration) or duration < 0 or tempo <= 0 or strings < 1:
         raise ValueError('Некорректные параметры нотного представления.')
     x, margin = 96, 24
-    bar_width = 330
-    bars_per_row = max(1, (width - x - margin) // bar_width)
+    available = max(330, width-x-margin)
     bar_seconds = 240.0 / tempo
-    total_bars = max(1, ceil(duration / bar_seconds - 1e-8))
-    height = strings * 23 + 125
-    systems = []
-    for first in range(0, total_bars, bars_per_row):
-        n = min(bars_per_row, total_bars - first)
-        systems.append(System(first, n, first * bar_seconds, (first+n) * bar_seconds,
-                              x, 28 + len(systems) * height, n * bar_width, bar_seconds))
+    total_bars = max(1, ceil(duration/bar_seconds - 1e-8))
+    by_bar = [[] for _ in range(total_bars)]
+    for attack in sorted(set(attack_times)):
+        if 0 <= attack < total_bars*bar_seconds:
+            by_bar[min(total_bars-1, int(attack/bar_seconds))].append(attack)
+    bar_anchors = []
+    for bar, attacks in enumerate(by_bar):
+        start, end = bar*bar_seconds, (bar+1)*bar_seconds
+        # The 330 px baseline stays time-proportional; close attack columns get
+        # extra notation space rather than collision or a displaced fret label.
+        points = [(start, 0.)]
+        scale = 330/bar_seconds
+        for attack in attacks:
+            if attack <= start+1e-8:
+                continue
+            t0, px0 = points[-1]
+            points.append((attack, px0+max(45., (attack-t0)*scale)))
+        t0, px0 = points[-1]
+        points.append((end, px0+max(45. if attacks else 0., (end-t0)*scale)))
+        bar_anchors.append(points)
+    systems, current, total_width, first = [], [], 0., 0
+    height = strings*23+100
+
+    def append_system():
+        bars = len(current)
+        anchors = []
+        offset = 0.
+        for points in current:
+            anchors.extend((t, offset+px) for t, px in points[:-1])
+            offset += points[-1][1]
+        anchors.append((current[-1][-1][0], offset))
+        systems.append(System(first, bars, first*bar_seconds, (first+bars)*bar_seconds,
+                              x, 28+len(systems)*height, offset, bar_seconds, tuple(anchors)))
+
+    for index, points in enumerate(bar_anchors):
+        bar_width = points[-1][1]
+        if current and total_width+bar_width > available:
+            append_system()
+            current, total_width, first = [], 0., index
+        current.append(points)
+        total_width += bar_width
+    if current:
+        append_system()
     return systems
 
 
@@ -109,13 +153,26 @@ class TabView(ttk.Frame):
         self.canvas.yview_moveto(0)
 
     def select_note(self, chord_index: int, note_index: int, scroll=False):
+        previous = self.selected
         self.selected = (chord_index, note_index)
-        self._draw()
+        # Selection is a style change, not a score change. Even a score with
+        # several thousand notes keeps its existing canvas items intact.
+        colors = THEMES[self.theme_key]
+        if previous is not None and previous != self.selected:
+            i,j = previous
+            self.canvas.itemconfigure(f'note-bg:{i}:{j}', fill=colors['score'])
+            self.canvas.itemconfigure(f'note-text:{i}:{j}', fill=colors['ink'])
+        self.canvas.itemconfigure(f'note-bg:{chord_index}:{note_index}', fill=colors['accent'])
+        self.canvas.itemconfigure(f'note-text:{chord_index}:{note_index}', fill=accent_ink(self.theme_key))
         if scroll:
             bounds = self.canvas.bbox(f'note:{chord_index}:{note_index}')
             region = self.canvas.cget('scrollregion').split()
             if bounds and region and float(region[-1]) > 0:
                 self.canvas.yview_moveto(max(0, (bounds[1]-45) / float(region[-1])))
+                if float(region[-2]) > self.canvas.winfo_width():
+                    left = self.canvas.canvasx(0)
+                    if bounds[0] < left or bounds[2] > left+self.canvas.winfo_width():
+                        self.canvas.xview_moveto(max(0,(bounds[0]-100)/float(region[-2])))
 
     def _current_note(self):
         current = self.canvas.find_withtag('current')
@@ -153,11 +210,29 @@ class TabView(ttk.Frame):
                           anchor='nw', fill=p['ink'], font=('Segoe UI', 11))
             c.configure(scrollregion=(0, 0, width, max(c.winfo_height(), 100)))
             return
-        fret_color, warn_color, uncertain_color = p['ink'], '#aa2727', '#83540c'
+        fret_color = p['ink']
         tunes = list(reversed(score.tuning))
-        systems = layout_systems(score.duration, score.tempo, len(tunes), width)
-        chord_times = [(i, ch) for i, ch in enumerate(score.chords)]
+        # Unassigned detections are intentionally NOT drawn below the strings.
+        # They remain in the score and in the separate review list.
+        def placed(note):
+            return note.string is not None and note.fret is not None and 1 <= note.string <= len(tunes)
+
+        chord_times = [(i, ch, [(j, n) for j,n in enumerate(ch.notes) if placed(n)])
+                       for i,ch in enumerate(score.chords)]
+        chord_times = [(i,ch,notes) for i,ch,notes in chord_times if notes]
+        systems = layout_systems(score.duration, score.tempo, len(tunes), width,
+                                 [ch.start for _,ch,_ in chord_times])
+        # A sweeping index retains only currently sounding chords instead of
+        # scanning every chord for every line of a long score.
+        chord_times.sort(key=lambda item:item[1].start)
+        chord_cursor = 0
+        active_chords = []
         for system in systems:
+            active_chords = [entry for entry in active_chords if entry[1].end > system.start]
+            while chord_cursor < len(chord_times) and chord_times[chord_cursor][1].start < system.end:
+                if chord_times[chord_cursor][1].end > system.start:
+                    active_chords.append(chord_times[chord_cursor])
+                chord_cursor += 1
             x, y = system.x, system.y
             top = y+43
             bottom = top+(len(tunes)-1)*23
@@ -169,48 +244,46 @@ class TabView(ttk.Frame):
                               fill=p['ink'], font=('Consolas', 10))
                 c.create_line(x, line_y, x+system.width, line_y, fill=p['grid'], width=1)
             for bar in range(system.bars+1):
-                px = x + (system.width/system.bars)*bar
+                px = system.x_at(system.start+bar*system.bar_seconds)
                 c.create_line(px, top-7, px, bottom+7, fill=p['ink'], width=2)
                 if bar < system.bars:
                     c.create_text(px+6, y+12, text=str(system.first_bar+bar+1), anchor='w',
                                   fill=p['ink'], font=('Segoe UI', 8))
                     for beat in range(1, 4):
-                        gx = px + (system.width/system.bars)*beat/4
+                        gx = system.x_at(system.start+(bar+beat/4)*system.bar_seconds)
                         c.create_line(gx, top-4, gx, bottom+4, fill=p['grid'], dash=(2, 4))
             # Show individual sustained note paths on all systems they intersect.
-            for chord_index, chord in chord_times:
+            for chord_index, chord, notes in active_chords:
                 if chord.end <= system.start or chord.start >= system.end:
                     continue
                 if system.start <= chord.start < system.end:
                     cx = min(x+system.width-9, system.x_at(chord.start)+7)
-                    c.create_text(cx, top-13, text=rhythm_label(chord.end-chord.start, score.tempo),
+                    c.create_text(cx, top-13, text=rhythm_label(max(n.end for _,n in notes)-chord.start, score.tempo),
                                   fill=p['ink'], font=('Consolas', 7), anchor='w')
-                for note_index, note in enumerate(chord.notes):
-                    if note.end <= system.start or note.start >= system.end:
+                for note_index, note in notes:
+                    if note.end <= system.start or chord.start >= system.end:
                         continue
                     tag = f'note:{chord_index}:{note_index}'
-                    shown = note.string is not None and note.fret is not None and 1 <= note.string <= len(tunes)
-                    note_y = top+(note.string-1)*23 if shown else bottom+28
-                    x0 = system.x_at(max(note.start, system.start))
+                    note_y = top+(note.string-1)*23
+                    x0 = system.x_at(max(chord.start, system.start))
                     x1 = system.x_at(min(note.end, system.end))
-                    uncertain = note.ambiguous or note.confidence < .60
-                    color = warn_color if not shown else uncertain_color if uncertain else fret_color
+                    color = fret_color
                     if x1-x0 > 10:
                         c.create_line(x0+2, note_y+8, x1-2, note_y+8, fill=color,
                                       width=2, stipple='gray50', tags=(tag,))
-                    if system.start <= note.start < system.end:
+                    if system.start <= chord.start < system.end:
                         nx = min(x+system.width-8, max(x+8, x0+7))
-                        label = str(note.fret) if shown else f'!{note_name(note.midi)}'
+                        label = str(note.fret)
                         selected = self.selected == (chord_index, note_index)
-                        half_width = 10 if shown else 20
+                        half_width = 10
                         c.create_rectangle(nx-half_width, note_y-9, nx+half_width, note_y+9,
                                            fill=p['accent'] if selected else p['score'],
-                                           outline='', tags=(tag,))
+                                           outline='', tags=(tag, f'note-bg:{chord_index}:{note_index}'))
                         c.create_text(nx, note_y, text=label, fill=accent_ink(key) if selected else color,
-                                      font=('Consolas', 11, 'bold'), tags=(tag,))
+                                      font=('Consolas', 11, 'bold'), tags=(tag, f'note-text:{chord_index}:{note_index}'))
             # Show leading / intermediate / trailing silence from actual note intervals.
             intervals=sorted((max(n.start,system.start),min(n.end,system.end))
-                             for _,ch in chord_times for n in ch.notes
+                             for _,_,notes in active_chords for _,n in notes
                              if n.start<system.end and n.end>system.start)
             cursor=system.start
             for a,b in intervals+[(min(system.end,score.duration),min(system.end,score.duration))]:
@@ -222,5 +295,5 @@ class TabView(ttk.Frame):
                             c.create_text((start_x+end_x)/2,bottom+24,text='Пауза '+rhythm_label(a-cursor,score.tempo),fill=p['ink'],font=('Segoe UI',7))
                 cursor=max(cursor,b)
         last = systems[-1]
-        height = last.y+len(tunes)*23+100
+        height = last.y+len(tunes)*23+80
         c.configure(scrollregion=(0, 0, max(width, max(s.x+s.width+24 for s in systems)), height))

@@ -75,6 +75,30 @@ class TablatureTests(unittest.TestCase):
             for m in song.tracks[0].measures:
                 self.assertEqual(sum(b.duration.time for b in m.voices[0].beats),3840)
 
+    def test_distinct_bass_attacks_with_slight_tail_overlap_survive_gp5(self):
+        import guitarpro
+        from guitarpro.models import NoteType
+        # Observed attacks every eighth note. The model's estimated 60ms ringing
+        # overlap is trimmed only at the independently detected next onset.
+        raw=[Event(i*.25,i*.25+.31,28) for i in range(8)]
+        score=build_tab(raw,DEFAULT_TUNINGS['bass'],120,instrument='bass')
+        notes=[n for c in score.chords for n in c.notes]
+        self.assertEqual([(n.start,n.midi) for n in notes],[(n.start,n.midi) for n in raw])
+        self.assertEqual([n.string for n in notes],[4]*8)
+        self.assertEqual([n.detected_end for n in notes[:-1]],[n.end for n in raw[:-1]])
+        self.assertEqual([n.end for n in notes[:-1]],[n.start for n in raw[1:]])
+        self.assertIn('проверить',notes[0].reason)
+        with tempfile.TemporaryDirectory() as path:
+            def attacks(s,target):
+                song=guitarpro.parse(str(export_gp5(s,Path(path)/target)))
+                return [(b.start,n.realValue) for m in song.tracks[0].measures for b in m.voices[0].beats for n in b.notes if n.type==NoteType.normal]
+            self.assertEqual(attacks(score,'repeat.gp5'),[(960+480*i,28) for i in range(8)])
+            held=build_tab([Event(0,2,28)],DEFAULT_TUNINGS['bass'],120,instrument='bass')
+            self.assertEqual(attacks(held,'held.gp5'),[(960,28)])
+        long_overlap=build_tab([Event(0,.7,28),Event(.25,.5,28)],DEFAULT_TUNINGS['bass'],120,instrument='bass')
+        self.assertIsNone(long_overlap.chords[1].notes[0].string)
+        self.assertEqual(long_overlap.chords[0].notes[0].end,.7)
+
     def test_bass_gp5_tempo_and_validation(self):
         import guitarpro
         score=build_tab([Event(0,.3,28),Event(.4,.8,33)], 'E1 A1 D2 G2', 96, instrument='bass')
