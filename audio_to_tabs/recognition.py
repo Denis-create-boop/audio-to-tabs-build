@@ -10,6 +10,7 @@ from functools import lru_cache
 import hashlib
 import math
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -327,13 +328,53 @@ def _audio_path(path: str | os.PathLike[str]) -> Path:
     return candidate
 
 
+class _DemucsProgressMonitor:
+    """Incrementally read actual tqdm percent tokens from one local process.
+
+    Tqdm writes carriage returns and can split a token across file reads.
+    Missing/locked logs stay indeterminate; never invent completion.
+    """
+    _token = re.compile(rb"[\r\n][ \t]*(\d{1,3})%\|")
+
+    def __init__(self, path: Path, callback: Progress):
+        self.path = path
+        self.callback = callback
+        self.offset = 0
+        self.tail = b"\n"
+        self.last = -1
+
+    def feed(self, chunk: bytes) -> None:
+        data = self.tail + chunk
+        for match in self._token.finditer(data):
+            value = int(match.group(1))
+            if self.last < value <= 100:
+                self.last = value
+                self.callback(f"Разделение микса: {value}%")
+        # Enough for any partial percent token, not for unbounded history.
+        self.tail = data[-24:]
+
+    def poll(self) -> None:
+        try:
+            with self.path.open("rb") as stream:
+                stream.seek(self.offset)
+                while chunk := stream.read(64 * 1024):
+                    self.offset += len(chunk)
+                    self.feed(chunk)
+        except OSError:
+            # Progress is advisory, so a not-yet-created or temporarily
+            # unreadable child log must not interrupt actual analysis.
+            return
+
+
 def _run_process(
-    command: list[str], log_file: Path, cancel: Cancel | None, env: dict[str, str] | None = None
+    command: list[str], log_file: Path, cancel: Cancel | None, env: dict[str, str] | None = None,
+    *, progress: Progress | None = None, progress_log: Path | None = None,
 ) -> None:
     # Never use a shell, nor PIPE that could block a child with large logs.
     # The child has no access to the user's audio directory for output.
     _check_cancel(cancel)
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    monitor = _DemucsProgressMonitor(progress_log or log_file, progress) if progress is not None else None
     try:
         with log_file.open("wb") as log:
             process = subprocess.Popen(
@@ -343,7 +384,11 @@ def _run_process(
             try:
                 while process.poll() is None:
                     _check_cancel(cancel)
+                    if monitor is not None:
+                        monitor.poll()
                     time.sleep(0.15)
+                if monitor is not None:
+                    monitor.poll()
             except BaseException:
                 process.terminate()
                 try:
@@ -371,6 +416,38 @@ def ffmpeg_executable() -> str | None:
         return imageio_ffmpeg.get_ffmpeg_exe()
     except (ImportError, RuntimeError, OSError):
         return shutil.which("ffmpeg")
+
+
+@dataclass(frozen=True)
+class LocalToolsStatus:
+    """Presence and integrity of offline preparation, not model inference."""
+    ffmpeg: bool
+    demucs: bool
+
+    @property
+    def ready(self) -> bool:
+        return self.ffmpeg and self.demucs
+
+
+def local_tools_status() -> LocalToolsStatus:
+    """Read-only readiness check; no network, writes, or model initialization.
+
+    In a frozen build this hashes the verified FFmpeg binary and Demucs
+    checkpoint (roughly 117 MB combined). Use a GUI background worker,
+    not the UI/event thread. It verifies the local descriptor as well.
+    Ordinary source mode checks the installed decoder's path.
+    """
+    try:
+        decoder = ffmpeg_executable()
+        ffmpeg_ready = bool(decoder and (Path(decoder).is_file() or shutil.which(decoder)))
+    except (OSError, RuntimeError, ValueError):
+        ffmpeg_ready = False
+    try:
+        _offline_repo()
+        demucs_ready = True
+    except (OSError, RuntimeError, ValueError):
+        demucs_ready = False
+    return LocalToolsStatus(ffmpeg_ready, demucs_ready)
 
 
 def _decode(source: Path, temp: Path, cancel: Cancel | None) -> Path:
@@ -461,6 +538,9 @@ def _separate(
     # Demucs invokes the executable by name. Give only this child a temporary
     # tool directory; no system PATH mutation or global installation.
     child_env = os.environ.copy()
+    # The windowed executable is relaunched as an internal worker. It must
+    # never show the application bootloader splash above the active GUI.
+    child_env["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"] = "1"
     if getattr(sys, "frozen", False) or not shutil.which("ffmpeg"):
         tools_dir = temp / "tools"
         tools_dir.mkdir()
@@ -472,8 +552,11 @@ def _separate(
         raise RecognitionError("Demucs не установлен. Установите зависимости разделения микса.")
     _report(progress, "Разделение микса на компьютере (CPU; это может занять несколько минут)…")
     output = temp / "stems"
-    command = _demucs_command(source, instrument, output, repo, temp / "demucs-worker.log")
-    _run_process(command, temp / "demucs.log", cancel, env=child_env)
+    worker_log = temp / "demucs-worker.log"
+    command = _demucs_command(source, instrument, output, repo, worker_log)
+    actual_log = worker_log if getattr(sys, "frozen", False) else temp / "demucs.log"
+    _run_process(command, temp / "demucs.log", cancel, env=child_env,
+                 progress=progress, progress_log=actual_log)
     stem = output / _MODEL_NAME / source.stem / (instrument + ".wav")
     if not stem.is_file():
         raise RecognitionError("Demucs завершился, но не выдал дорожку выбранного инструмента.")

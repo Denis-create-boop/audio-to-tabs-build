@@ -59,11 +59,15 @@ def rounded_image(master, fill, size=25, radius=10):
     """Nine-slice image, rounded corners without a border or a raster dependency."""
     result=tk.PhotoImage(master=master,width=size,height=size)
     for y in range(size):
+        cy=max(radius-.5,min(y,size-radius-.5))
+        active=[]
         for x in range(size):
             cx=max(radius-.5,min(x,size-radius-.5))
-            cy=max(radius-.5,min(y,size-radius-.5))
             if (x-cx)**2+(y-cy)**2 <= radius**2:
-                result.put(fill,(x,y))
+                active.append(x)
+        if active:
+            # One Tcl call for a contiguous span instead of hundreds of pixels.
+            result.put(fill,to=(active[0],y,active[-1]+1,y+1))
     return result
 
 

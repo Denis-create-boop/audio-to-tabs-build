@@ -39,6 +39,35 @@ jobs:
         run: python -m unittest discover -s tests -p "test_*.py" -v
       - name: Freeze native Windows app
         run: python -m PyInstaller --clean --noconfirm packaging/AudioToTabs.spec
+      - name: Verify native bootloader splash and actual GUI readiness
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path dist/AudioToTabs/AudioToTabs.exe).Path
+          # First launch is intentionally unsuppressed. No model initialization
+          # or network preparation needed for startup visual/IPC smoke.
+          Remove-Item Env:PYINSTALLER_SUPPRESS_SPLASH_SCREEN -ErrorAction SilentlyContinue
+          foreach ($suppressed in @($false, $true)) {
+            $result = Join-Path $env:RUNNER_TEMP "splash-$suppressed.json"
+            $arguments = @('--splash-smoke','--result',"`"$result`"")
+            if ($suppressed) {
+              $env:PYINSTALLER_SUPPRESS_SPLASH_SCREEN='1'
+              $arguments += '--expect-suppressed'
+            }
+            $watch=[System.Diagnostics.Stopwatch]::StartNew()
+            $process=Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
+            if (!$process.WaitForExit(60000)) {
+              $process.Kill()
+              throw 'Native splash startup smoke timed out'
+            }
+            $watch.Stop()
+            Write-Host "Native launch-to-exit seconds: $($watch.Elapsed.TotalSeconds); suppressed=$suppressed"
+            if (Test-Path $result) { Get-Content $result }
+            if ($process.ExitCode -ne 0 -or !(Test-Path $result)) { throw "Native splash smoke failed: $($process.ExitCode)" }
+            $data=Get-Content $result -Raw | ConvertFrom-Json
+            if (!$data.success -or !$data.frozen -or !$data.main_window_mapped -or !$data.closed -or ($data.initial_alive -eq $suppressed)) { throw 'Native splash lifecycle/suppression checks failed' }
+          }
+          # Native suppression must be inherited BEFORE bootloader startup.
+          "PYINSTALLER_SUPPRESS_SPLASH_SCREEN=1" >> $env:GITHUB_ENV
       - name: Prepare local test tools from official sources (not redistributed)
         shell: pwsh
         run: |
@@ -61,7 +90,7 @@ jobs:
           if (Test-Path $result) { Get-Content $result }
           if ($process.ExitCode -ne 0 -or !(Test-Path $result)) { throw "Frozen smoke failed: $($process.ExitCode)" }
           $data = Get-Content $result -Raw | ConvertFrom-Json
-          if (!$data.success -or !$data.frozen -or !$data.mixed_worker.completed -or !$data.guitar.gp5_valid -or !$data.bass.gp5_valid) { throw 'Required frozen checks not complete' }
+          if (!$data.success -or !$data.frozen -or !$data.instrument_dropdown.opened -or !$data.instrument_dropdown.bass_selected -or !$data.instrument_dropdown.popup_closed -or $data.instrument_dropdown.string_count -ne 4 -or !$data.mixed_worker.completed -or !$data.guitar.gp5_valid -or !$data.bass.gp5_valid) { throw 'Required frozen checks not complete' }
       - name: Create ZIP with licenses and SHA256
         run: python packaging/finalize-package.py
       - name: Publish verified ZIP to temporary public snapshot only

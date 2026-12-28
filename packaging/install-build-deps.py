@@ -16,7 +16,7 @@ for line in Path('requirements.txt').read_text(encoding='utf-8').splitlines():
     line=line.strip()
     if line and not line.startswith('#') and not line.lower().startswith('basic-pitch=='):
         req.append(line)
-pip('install',*req,'typing-extensions>=4.8','pyinstaller==6.22.3','pyinstaller-hooks-contrib==2026.11')
+pip('install',*req,'typing-extensions>=4.8','pyinstaller==6.22.3','pyinstaller-hooks-contrib==2026.11','Pillow==13.0.0')
 # Basic Pitch metadata selects TensorFlow on Python>=3.11/non-Darwin. The app
 # intentionally uses its bundled ONNX only; all inference deps are in pins.
 pip('install','--no-deps','basic-pitch==0.4.0')

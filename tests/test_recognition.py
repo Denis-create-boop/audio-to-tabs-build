@@ -68,6 +68,88 @@ def make_chord_fixture(path: Path):
         stream.writeframes((audio * 32767).astype("<i2").tobytes())
 
 
+class DemucsProgressTests(unittest.TestCase):
+    def test_parser_split_tokens_and_monotonic_measured_percent(self):
+        from audio_to_tabs.recognition import _DemucsProgressMonitor
+        messages = []
+        monitor = _DemucsProgressMonitor(Path("unused"), messages.append)
+        monitor.feed(b"unrelated log 42%|ignored\r  0%| abc\r  4")
+        monitor.feed(b"2%| abc\r  42%| repeat\r 17%| backwards")
+        monitor.feed(b"\r 150%| impossible\n 99%| last")
+        self.assertEqual(messages, ["Разделение микса: 0%", "Разделение микса: 42%",
+                                    "Разделение микса: 99%"])
+        monitor.feed(b"\r100%| actual completed")
+        self.assertEqual(messages[-1], "Разделение микса: 100%")
+
+    def test_poll_missing_and_incremental_log_no_fake_completion(self):
+        from audio_to_tabs.recognition import _DemucsProgressMonitor
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "worker.log"
+            messages = []
+            monitor = _DemucsProgressMonitor(path, messages.append)
+            monitor.poll()
+            self.assertEqual(messages, [])
+            path.write_bytes(b"\r  7%| elapsed")
+            monitor.poll()
+            monitor.poll()
+            with path.open("ab") as stream:
+                stream.write(b"\r 32%| elapsed")
+            monitor.poll()
+            self.assertEqual(messages, ["Разделение микса: 7%", "Разделение микса: 32%"])
+
+    def test_real_process_log_reports_only_observed_progress(self):
+        import sys
+        from audio_to_tabs.recognition import _run_process
+        with tempfile.TemporaryDirectory() as temp:
+            messages = []
+            log = Path(temp) / "demucs.log"
+            script = "import sys,time;sys.stderr.write('\\r 2%| started');sys.stderr.flush();time.sleep(.2);sys.stderr.write('\\r 54%| later');sys.stderr.flush()"
+            _run_process([sys.executable, "-c", script], log, None,
+                         progress=messages.append)
+            self.assertEqual(messages, ["Разделение микса: 2%", "Разделение микса: 54%"])
+
+
+class LocalToolsStatusTests(unittest.TestCase):
+    def test_prepared_missing_corrupt_status_and_cached_prepare_no_network(self):
+        import hashlib
+        from audio_to_tabs import recognition as r
+        binary_data = b"synthetic decoder"
+        checkpoint_data = b"synthetic checkpoint"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            tools = root / "tools"
+            models = root / "models"
+            repo = models / "demucs"
+            with patch.dict("os.environ", {"AUDIO_TO_TABS_TOOLS": str(tools),
+                                     "AUDIO_TO_TABS_MODELS": str(models)}), patch(
+                "sys.frozen", True, create=True
+            ), patch("sys.platform", "win32"), patch.object(
+                r, "_FFMPEG_BINARY_SHA256", hashlib.sha256(binary_data).hexdigest()
+            ), patch.object(
+                r, "_SHA256", hashlib.sha256(checkpoint_data).hexdigest()
+            ), patch.object(r, "urlopen") as download:
+                self.assertEqual(r.local_tools_status(), r.LocalToolsStatus(False, False))
+                self.assertFalse(tools.exists())
+                self.assertFalse(repo.exists())
+                tools.mkdir()
+                (tools / "ffmpeg.exe").write_bytes(binary_data)
+                self.assertEqual(r.local_tools_status(), r.LocalToolsStatus(True, False))
+                repo.mkdir(parents=True)
+                (repo / r._CHECKPOINT).write_bytes(checkpoint_data)
+                descriptor = repo / (r._MODEL_NAME + ".yaml")
+                self.assertFalse(r.local_tools_status().demucs)
+                descriptor.write_text(r._MODEL_YAML, encoding="utf-8")
+                self.assertTrue(r.local_tools_status().ready)
+                self.assertEqual(r.prepare_models(), repo)
+                self.assertTrue(r.local_tools_status().ready)
+                descriptor.write_bytes(b"\xff")
+                self.assertEqual(r.local_tools_status(), r.LocalToolsStatus(True, False))
+                descriptor.write_text(r._MODEL_YAML, encoding="utf-8")
+                (tools / "ffmpeg.exe").write_bytes(b"corrupt")
+                self.assertEqual(r.local_tools_status(), r.LocalToolsStatus(False, True))
+                download.assert_not_called()
+
+
 class FrozenToolsTests(unittest.TestCase):
     def test_analysis_never_downloads_missing_frozen_decoder(self):
         from audio_to_tabs.recognition import ffmpeg_executable
@@ -149,6 +231,28 @@ class FrozenWorkerTests(unittest.TestCase):
             cmd = _demucs_command(source, "bass", output, repo, log)
             self.assertEqual(cmd, [executable, "--demucs-worker", "--source", str(source),
                 "--instrument", "bass", "--out", str(output), "--log", str(log)])
+
+    def test_frozen_separator_suppresses_child_splash(self):
+        from audio_to_tabs.recognition import _separate
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "input.wav"
+            decoder = root / "ffmpeg.exe"
+            decoder.write_bytes(b"fixture")
+            stem = root / "stems" / "htdemucs_6s" / "input" / "bass.wav"
+            stem.parent.mkdir(parents=True)
+            stem.touch()
+            with patch("sys.frozen", True, create=True), patch.dict(
+                "os.environ", {"PYINSTALLER_SUPPRESS_SPLASH_SCREEN": "0"}
+            ), patch("audio_to_tabs.recognition._offline_repo", return_value=root), patch(
+                "audio_to_tabs.recognition.ffmpeg_executable", return_value=str(decoder)
+            ), patch("importlib.util.find_spec", return_value=object()), patch(
+                "audio_to_tabs.recognition._run_process"
+            ) as run:
+                self.assertEqual(_separate(source, "bass", root, None, None), stem)
+                self.assertEqual(run.call_args.kwargs["env"]["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"], "1")
+                self.assertEqual(run.call_args.kwargs["progress_log"], root / "demucs-worker.log")
+                self.assertEqual(os.environ["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"], "0")
 
     def test_worker_dispatch_without_gui(self):
         from audio_to_tabs.__main__ import main

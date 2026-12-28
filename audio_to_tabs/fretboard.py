@@ -14,6 +14,7 @@ class FretboardView(ttk.Frame):
         super().__init__(parent)
         self.palette=THEMES[DEFAULT_THEME]
         self.score=None; self.note=None
+        self.preview=None
         self.expanded=True
         self.columnconfigure(0,weight=1)
         top=ttk.Frame(self); top.grid(row=0,column=0,sticky='ew',pady=(0,4)); top.columnconfigure(1,weight=1)
@@ -35,6 +36,15 @@ class FretboardView(ttk.Frame):
             self.canvas.grid(); self.scroll.grid(); self.toggle.configure(text='Скрыть гриф'); self._draw()
         else:
             self.canvas.grid_remove(); self.scroll.grid_remove(); self.toggle.configure(text='Показать гриф')
+
+    def set_preview(self,tuning,max_fret):
+        if self.score is not None:
+            return
+        preview=(tuple(tuning),max_fret)
+        if preview==self.preview:return
+        self.preview=preview
+        self.description.set('Предпросмотр выбранного строя. Ноты появятся после распознавания.')
+        if self.canvas.winfo_ismapped(): self._draw()
 
     def set_score(self,score):
         self.score=score; self.note=None
@@ -64,10 +74,10 @@ class FretboardView(ttk.Frame):
     def _draw(self):
         c=self.canvas; c.delete('all')
         width=max(c.winfo_width(),450)
-        if self.score is None:
+        if self.score is None and self.preview is None:
             c.create_text(16,25,text='Гриф появится после распознавания.',fill=self.palette['muted'],anchor='w',font=('Segoe UI',9)); return
-        tuning=list(reversed(self.score.tuning)); strings=len(tuning)
-        max_fret=self.score.max_fret
+        raw_tuning,max_fret=(self.score.tuning,self.score.max_fret) if self.score is not None else self.preview
+        tuning=list(reversed(raw_tuning)); strings=len(tuning)
         left,step,top,spacing=62,29,25,11
         total_width=max(width,left+(max_fret+1)*step+12)
         height=top+(strings-1)*spacing+14

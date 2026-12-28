@@ -1,7 +1,11 @@
 Audio to Tabs, Windows 10/11 x64 portable personal build
 
 1. Extract the entire archive. Keep AudioToTabs.exe and _internal together.
-2. Double click AudioToTabs.exe. Python, pip, and system installation are not required.
+2. Double click AudioToTabs.exe. A native startup splash appears immediately
+   while the interface loads and closes when the main window is ready. Python,
+   pip, and system installation are not required.
+   CLI callers can suppress the startup splash by setting
+   PYINSTALLER_SUPPRESS_SPLASH_SCREEN=1 before launching the EXE.
 3. For first use select Prepare Tools in the app (or start AudioToTabs.exe prepare-tools).
    This explicitly downloads FFmpeg from its official package provider to app cache.
 4. For mixed songs separately prepare the official Demucs checkpoint. Local personal

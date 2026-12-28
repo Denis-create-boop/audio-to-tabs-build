@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 """Windows x64, CPU-only portable app. Run from repository root with PyInstaller."""
 import sys
+import subprocess
 from pathlib import Path
 from importlib.metadata import distributions
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
@@ -60,6 +61,13 @@ def allowed(item):
 
 a.datas=[entry for entry in a.datas if allowed(entry)]
 a.binaries=[entry for entry in a.binaries if allowed(entry)]
+# True bootloader splash, visible before the Python GUI starts. The PNG is
+# generated only in the build directory (never committed); no fake progress.
+splash_image=root/'build'/'generated_assets'/'splash.png'
+subprocess.check_call([sys.executable,str(root/'packaging'/'generate_splash.py'),str(splash_image)])
+splash=Splash(str(splash_image),binaries=a.binaries,datas=a.datas,
+    text_pos=(65,233),text_size=-16,text_font='Segoe UI',text_color='#d7e0e3',
+    text_default='Запуск приложения…',always_on_top=True,center='active')
 pyz=PYZ(a.pure)
-exe=EXE(pyz,a.scripts,[],exclude_binaries=True,name='AudioToTabs',debug=False,bootloader_ignore_signals=False,strip=False,upx=False,console=False,disable_windowed_traceback=False)
-coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='AudioToTabs')
+exe=EXE(pyz,splash,a.scripts,[],exclude_binaries=True,name='AudioToTabs',debug=False,bootloader_ignore_signals=False,strip=False,upx=False,console=False,disable_windowed_traceback=False)
+coll=COLLECT(exe,splash.binaries,a.binaries,a.datas,strip=False,upx=False,name='AudioToTabs')

@@ -166,6 +166,140 @@ class GuiLogicTests(unittest.TestCase):
         for text in ('nan','invalid','400'):
             with self.assertRaises(ValueError):effective_bpm(text)
 
+    def test_gui_module_does_not_eagerly_import_recognition(self):
+        import subprocess,sys
+        command=[sys.executable,'-c','import sys; import audio_to_tabs.gui; assert "audio_to_tabs.recognition" not in sys.modules; assert "torch" not in sys.modules; assert "numpy" not in sys.modules']
+        subprocess.run(command,check=True)
+
+    def test_all_tuning_presets_valid(self):
+        from audio_to_tabs.gui import PRESETS
+        from audio_to_tabs.tablature import parse_tuning
+        for instrument,presets in PRESETS.items():
+            for name,text in presets.items():
+                with self.subTest(instrument=instrument,preset=name):
+                    self.assertTrue(4<=len(parse_tuning(text,instrument))<=7)
+        self.assertEqual(parse_tuning(PRESETS['guitar']['Drop C'],'guitar'),(36,43,48,53,57,62))
+        self.assertEqual(parse_tuning(PRESETS['bass']['6 струн — B'],'bass'),(23,28,33,38,43,48))
+
+    @unittest.skipUnless(os.environ.get('DISPLAY') or os.name=='nt','no GUI display')
+    def test_first_run_setup_prompt_is_local_and_explicit(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from unittest.mock import patch
+        from time import monotonic,sleep
+        from audio_to_tabs.gui import Application
+        from audio_to_tabs.recognition import LocalToolsStatus
+        root=tk.Tk()
+        try:
+            app=Application(root);root.update()
+            # Heartbeat and measured separation percent are stage-local.
+            app._set_busy(True)
+            app._show_progress('Декодирование локального аудиофайла…')
+            self.assertIn('Декодирование',app.progress_label.get())
+            self.assertEqual(str(app.progress.cget('mode')),'indeterminate')
+            with patch('audio_to_tabs.gui.monotonic',return_value=app._progress_start+125):
+                app._show_progress('Разделение микса: 42%')
+                self.assertEqual(float(app.progress.cget('value')),42)
+                self.assertIn('02:05 · Разделение: 42% этапа',app.progress_label.get())
+            app._show_progress('Распознавание высоты нот и времени (Basic Pitch ONNX)…')
+            self.assertEqual(str(app.progress.cget('mode')),'indeterminate')
+            app._set_busy(False);self.assertEqual(float(app.progress.cget('value')),0)
+            app._set_busy(True);app._set_busy(False,completed=True)
+            self.assertEqual(float(app.progress.cget('value')),100)
+            def wait_for(pred):
+                deadline=monotonic()+3
+                while not pred() and monotonic()<deadline:root.update();sleep(.03)
+                return pred()
+            def live_prompt():
+                return app.setup_window is not None and app.setup_window.winfo_exists()
+            def children(w):
+                for child in w.winfo_children():
+                    yield child;yield from children(child)
+            with patch.dict(os.environ,{'AUDIO_TO_TABS_SKIP_SETUP_PROMPT':'1'}),patch('audio_to_tabs.recognition.local_tools_status') as check:
+                app._startup_setup_check();check.assert_not_called();self.assertFalse(live_prompt())
+            with patch('audio_to_tabs.recognition.local_tools_status',return_value=LocalToolsStatus(False,False)),patch('audio_to_tabs.recognition.prepare_models') as download:
+                app._startup_setup_check(force=True)
+                self.assertTrue(wait_for(live_prompt));download.assert_not_called()
+                popup=app.setup_window
+                skip=next(w for w in children(popup) if isinstance(w,ttk.Button) and w.cget('text')=='Пропустить')
+                skip.invoke();self.assertFalse(live_prompt());download.assert_not_called()
+            with patch('audio_to_tabs.recognition.local_tools_status',return_value=LocalToolsStatus(False,False)),patch('audio_to_tabs.recognition.prepare_models') as download,patch('audio_to_tabs.gui.messagebox.askyesno',return_value=False):
+                app._startup_setup_check(force=True);self.assertTrue(wait_for(live_prompt))
+                popup=app.setup_window
+                prepare=next(w for w in children(popup) if isinstance(w,ttk.Button) and w.cget('text')=='Подготовить')
+                prepare.invoke();download.assert_not_called();self.assertTrue(live_prompt())
+                popup.destroy()
+            with patch('audio_to_tabs.recognition.local_tools_status',return_value=LocalToolsStatus(True,True)),patch('audio_to_tabs.recognition.prepare_models') as download:
+                app._startup_setup_check(force=True)
+                until=monotonic()+.25
+                while monotonic()<until:root.update();sleep(.02)
+                self.assertFalse(live_prompt());download.assert_not_called()
+            # Mixed-file recognition checks real local status before calling a model.
+            with TemporaryDirectory() as d:
+                path=Path(d)/'own.wav';path.write_bytes(b'local audio fixture')
+                app.path.set(str(path))
+                with patch('audio_to_tabs.recognition.local_tools_status',return_value=LocalToolsStatus(False,False)),patch('audio_to_tabs.recognition.recognize') as model:
+                    app._start();self.assertTrue(wait_for(live_prompt));model.assert_not_called()
+                    self.assertFalse(app.busy);app.setup_window.destroy()
+        finally:root.destroy()
+
+    @unittest.skipUnless(os.environ.get('DISPLAY') or os.name=='nt','no GUI display')
+    def test_dropdown_custom_tuning_and_preview(self):
+        import tkinter as tk
+        from tkinter import ttk
+        from audio_to_tabs.gui import Application,PRESETS,CUSTOM
+        from audio_to_tabs.tablature import parse_tuning
+        root=tk.Tk()
+        try:
+            app=Application(root); root.update_idletasks();root.update()
+            self.assertEqual(app.fretboard.preview[0],(40,45,50,55,59,64))
+            combo=app.instrument_combo
+            if root.tk.call('tk','windowingsystem')!='aqua':
+                root.tk.call('ttk::combobox::Post',str(combo));root.update()
+                popup=root.tk.call('ttk::combobox::PopdownWindow',str(combo))
+                lb=f'{popup}.f.l'
+                self.assertEqual(int(root.tk.call(lb,'size')),2)
+                root.tk.call(lb,'selection','clear',0,'end')
+                root.tk.call(lb,'selection','set',1)
+                root.tk.call('event','generate',lb,'<ButtonRelease-1>');root.update()
+            else:
+                combo.current(1);combo.event_generate('<<ComboboxSelected>>');root.update()
+            self.assertEqual(app.instrument.get(),'Бас-гитара')
+            self.assertEqual(app.tuning.get(),PRESETS['bass']['Стандартный'])
+            self.assertEqual(app.fretboard.preview[0],(28,33,38,43))
+            self.assertIn('6 струн — B',app.preset_combo.cget('values'))
+            app.preset_combo.set('6 струн — B');app.preset_combo.event_generate('<<ComboboxSelected>>');root.update()
+            self.assertEqual(app.fretboard.preview[0],(23,28,33,38,43,48))
+            app.custom_button.invoke();root.update()
+            window=next(w for w in root.winfo_children() if isinstance(w,tk.Toplevel))
+            def children(w):
+                for child in w.winfo_children():
+                    yield child;yield from children(child)
+            widgets=list(children(window))
+            fields=[w for w in widgets if isinstance(w,ttk.Combobox)]
+            self.assertEqual(len(fields),13)
+            fields[0].set('5');fields[0].event_generate('<<ComboboxSelected>>');root.update()
+            fields=[w for w in children(window) if isinstance(w,ttk.Combobox)]
+            self.assertEqual(len(fields),11)
+            fields[1].set('C');fields[2].set('1')
+            apply=next(w for w in children(window) if isinstance(w,ttk.Button) and w.cget('text')=='Применить')
+            apply.invoke();root.update()
+            self.assertEqual(app.preset.get(),CUSTOM)
+            self.assertEqual(parse_tuning(app.tuning.get(),'bass')[0],24)
+            self.assertEqual(app.fretboard.preview[0],parse_tuning(app.tuning.get(),'bass'))
+            self.assertEqual(len(app.fretboard.preview[0]),5)
+        finally:root.destroy()
+
+    @unittest.skipUnless(os.environ.get('DISPLAY') or os.name=='nt','no GUI display')
+    def test_gui_main_ready_callback_maps_actual_window(self):
+        from audio_to_tabs.gui import main
+        ready=[]
+        def on_ready(root):
+            ready.append(bool(root.winfo_ismapped()))
+            root.after(30,root.destroy)
+        main(on_ready=on_ready)
+        self.assertEqual(ready,[True])
+
     @unittest.skipUnless(os.environ.get('DISPLAY') or os.name=='nt','no GUI display')
     def test_real_tk_window_renderer_and_fretboard(self):
         import tkinter as tk
@@ -187,7 +321,8 @@ class GuiLogicTests(unittest.TestCase):
             for key,palette in THEMES.items():
                 app.theme_key=key;app._apply_theme();root.update_idletasks()
                 self.assertEqual(app.tab.canvas.cget('bg'),palette['score'])
-                self.assertEqual(app.waveform.canvas.cget('bg'),palette['well'])
+                self.assertEqual(app.controls_canvas.cget('bg'),palette['bg'])
+                self.assertFalse(hasattr(app,'waveform'))
                 self.assertEqual(app.fretboard.canvas.cget('bg'),palette['well'])
                 self.assertIs(app.score,original)
                 self.assertEqual(app.tab.selected,selected)
